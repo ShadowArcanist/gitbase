@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	gossh "golang.org/x/crypto/ssh"
 
@@ -38,6 +39,8 @@ var allowedCommands = map[string]bool{
 	"git-upload-archive": true,
 	"git-receive-pack":   true,
 }
+
+const handshakeTimeout = 10 * time.Second
 
 func (s *Server) Start() error {
 	signer, err := s.loadOrGenerateHostKey()
@@ -88,10 +91,13 @@ func (s *Server) authPublicKey(_ gossh.ConnMetadata, key gossh.PublicKey) (*goss
 }
 
 func (s *Server) handleConn(netConn net.Conn, config *gossh.ServerConfig) {
+	defer netConn.Close()
+	_ = netConn.SetDeadline(time.Now().Add(handshakeTimeout))
 	sConn, chans, reqs, err := gossh.NewServerConn(netConn, config)
 	if err != nil {
 		return
 	}
+	_ = netConn.SetDeadline(time.Time{})
 	defer sConn.Close()
 	go gossh.DiscardRequests(reqs)
 

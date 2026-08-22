@@ -88,6 +88,9 @@ func backfillRepoSizes(st *store.Store, repoDir string) {
 		return
 	}
 	for _, r := range repos {
+		if r.SizeBytes > 0 {
+			continue
+		}
 		dir := filepath.Join(repoDir, r.Slug+".git")
 		var total int64
 		_ = filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {

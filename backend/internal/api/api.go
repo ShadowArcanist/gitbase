@@ -32,8 +32,8 @@ func diskUsage(path string) (used, total int64) {
 	return int64(st.Used), int64(st.Total)
 }
 
-// memUsage returns RSS of this process and total RAM.
-// In containers it reads cgroup memory stats for accurate values.
+// memUsage returns cgroup usage in containers (including reclaimable cache)
+// and falls back to process RSS outside a container.
 func memUsage() (used, total int64) {
 	cgUsed, cgTotal := cgroupMemUsage()
 	if cgUsed > 0 {
@@ -93,10 +93,18 @@ func parseCgroupInt(b []byte) int64 {
 }
 
 func dirSize(path string) int64 {
+	return dirSizeExcept(path, "")
+}
+
+func dirSizeExcept(path, excludedDir string) int64 {
 	var total int64
-	_ = filepath.Walk(path, func(_ string, info os.FileInfo, err error) error {
+	excludedDir = filepath.Clean(excludedDir)
+	_ = filepath.Walk(path, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
+		}
+		if info.IsDir() && excludedDir != "." && filepath.Clean(path) == excludedDir {
+			return filepath.SkipDir
 		}
 		if !info.IsDir() {
 			total += info.Size()
@@ -182,7 +190,10 @@ func (s *Server) stats(w http.ResponseWriter, r *http.Request) {
 			namespaces[ns.Name] = struct{}{}
 		}
 	}
-	diskUsed := dirSize(s.Cfg.DataDir)
+	diskUsed := dirSizeExcept(s.Cfg.DataDir, s.Cfg.RepoDir)
+	for _, repo := range repos {
+		diskUsed += repo.SizeBytes
+	}
 	_, diskTotal := diskUsage(s.Cfg.DataDir)
 	ramUsed, ramTotal := memUsage()
 	writeJSON(w, 200, StatsResp{
