@@ -1163,6 +1163,86 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn pushes_and_clones_over_smart_http() {
+        use tokio::process::Command;
+        let temp = tempfile::tempdir().unwrap();
+        let state = app_state_for_test(temp.path()).await;
+        let repo_dir = state.config.repo_dir.join("test/repo.git");
+        tokio::fs::create_dir_all(repo_dir.parent().unwrap())
+            .await
+            .unwrap();
+        crate::git::run_plain(&["init", "--bare", repo_dir.to_string_lossy().as_ref()])
+            .await
+            .unwrap();
+        store::create_repo(&state.db, "test/repo", "test", "repo", "", "main")
+            .await
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(axum::serve(listener, router(state)).into_future());
+        let source = temp.path().join("source");
+        tokio::fs::create_dir_all(&source).await.unwrap();
+        for args in [
+            ["init", "-b", "main"].as_slice(),
+            ["config", "user.name", "Test"].as_slice(),
+            ["config", "user.email", "test@example.com"].as_slice(),
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&source)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        tokio::fs::write(source.join("README.md"), "hello")
+            .await
+            .unwrap();
+        for args in [
+            ["add", "README.md"].as_slice(),
+            ["commit", "-m", "initial"].as_slice(),
+        ] {
+            assert!(
+                Command::new("git")
+                    .args(args)
+                    .current_dir(&source)
+                    .status()
+                    .await
+                    .unwrap()
+                    .success()
+            );
+        }
+        let url = format!("http://127.0.0.1:{port}/git/test/repo.git");
+        assert!(
+            Command::new("git")
+                .args(["push", &url, "main"])
+                .current_dir(&source)
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        let clone = temp.path().join("http-clone");
+        assert!(
+            Command::new("git")
+                .args(["clone", &url, clone.to_string_lossy().as_ref()])
+                .status()
+                .await
+                .unwrap()
+                .success()
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(clone.join("README.md"))
+                .await
+                .unwrap(),
+            "hello"
+        );
+        server.abort();
+    }
+
     async fn app_state_for_test(data_dir: &std::path::Path) -> State {
         let config = Config {
             addr: ":0".into(),
