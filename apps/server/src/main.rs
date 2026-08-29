@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod db;
+mod store;
 mod web;
 
 use anyhow::Context;
@@ -23,9 +24,16 @@ async fn main() -> anyhow::Result<()> {
         .await
         .with_context(|| format!("failed to listen on {addr}"))?;
     tracing::info!(%addr, data = %config.data_dir.display(), "Gitbase started");
-    axum::serve(listener, app::router(State { db }))
-        .with_graceful_shutdown(shutdown())
-        .await?;
+    axum::serve(
+        listener,
+        app::router(State {
+            db,
+            config,
+            ssh_fingerprint: String::new(),
+        }),
+    )
+    .with_graceful_shutdown(shutdown())
+    .await?;
     Ok(())
 }
 
