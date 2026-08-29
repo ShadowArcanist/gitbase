@@ -55,7 +55,7 @@ tasks:
   run:
     desc: Build and run the bundled binary with ./data
     deps: [build]
-    cmds: [./{{.BIN_DIR}}/gitbase]
+    cmds: ['./{{.BIN_DIR}}/gitbase']
 
   docker:
     desc: Build Docker image gitbase:local
