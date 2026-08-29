@@ -7,6 +7,7 @@ mod git_http;
 mod media;
 mod ssh;
 mod store;
+mod system;
 mod web;
 
 use anyhow::Context;
@@ -24,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&config.repo_dir).await?;
     tokio::fs::create_dir_all(&config.tmp_dir).await?;
     let db = db::open(&config.db_path).await?;
+    tokio::spawn(system::backfill(db.clone(), config.repo_dir.clone()));
     let ssh_fingerprint = if config.ssh_enabled {
         ssh::start(&config, db.clone()).await?
     } else {

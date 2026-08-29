@@ -86,13 +86,19 @@ async fn stats(AppState(state): AppState<State>) -> Result<Json<Stats>, ApiError
     let namespace_count = sqlx::query_scalar("SELECT COUNT(*) FROM namespaces")
         .fetch_one(&state.db)
         .await?;
+    let (disk_used, disk_total, ram_used, ram_total) = crate::system::usage(
+        state.config.data_dir.clone(),
+        state.config.repo_dir.clone(),
+        disk_used,
+    )
+    .await;
     Ok(Json(Stats {
         repo_count,
         namespace_count,
         disk_used,
-        disk_total: 0,
-        ram_used: 0,
-        ram_total: 0,
+        disk_total,
+        ram_used,
+        ram_total,
     }))
 }
 
