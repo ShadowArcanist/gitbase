@@ -624,20 +624,55 @@ async fn comment_values(
     parent_col: &str,
     parent: i64,
 ) -> Result<Vec<Value>, ApiError> {
-    let q = format!(
+    let query = format!(
         "SELECT id,{parent_col},body,created_at,updated_at FROM {table} WHERE {parent_col}=? ORDER BY created_at"
     );
-    let rows = sqlx::query(&q).bind(parent).fetch_all(db).await?;
-    Ok(rows.into_iter().map(|r|json!({"id":r.get::<i64,_>(0),parent_col:r.get::<i64,_>(1),"body":r.get::<String,_>(2),"created_at":r.get::<String,_>(3),"updated_at":r.get::<String,_>(4)})).collect())
+    let rows = sqlx::query(&query).bind(parent).fetch_all(db).await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            comment_json(
+                parent_col,
+                row.get(0),
+                row.get(1),
+                row.get(2),
+                row.get(3),
+                row.get(4),
+            )
+        })
+        .collect())
 }
 async fn comment_by_id(db: &sqlx::SqlitePool, table: &str, id: i64) -> Result<Value, ApiError> {
-    let row = sqlx::query(&format!(
-        "SELECT id,body,created_at,updated_at FROM {table} WHERE id=?"
+    let parent_col = if table == "issue_comments" {
+        "issue_id"
+    } else {
+        "pr_id"
+    };
+    let query =
+        format!("SELECT id,{parent_col},body,created_at,updated_at FROM {table} WHERE id=?");
+    let row = sqlx::query(&query).bind(id).fetch_one(db).await?;
+    Ok(comment_json(
+        parent_col,
+        row.get(0),
+        row.get(1),
+        row.get(2),
+        row.get(3),
+        row.get(4),
     ))
-    .bind(id)
-    .fetch_one(db)
-    .await?;
-    Ok(
-        json!({"id":row.get::<i64,_>(0),"body":row.get::<String,_>(1),"created_at":row.get::<String,_>(2),"updated_at":row.get::<String,_>(3)}),
-    )
+}
+fn comment_json(
+    parent_col: &str,
+    id: i64,
+    parent: i64,
+    body: String,
+    created: String,
+    updated: String,
+) -> Value {
+    let mut value = serde_json::Map::new();
+    value.insert("id".into(), json!(id));
+    value.insert(parent_col.into(), json!(parent));
+    value.insert("body".into(), json!(body));
+    value.insert("created_at".into(), json!(created));
+    value.insert("updated_at".into(), json!(updated));
+    Value::Object(value)
 }
