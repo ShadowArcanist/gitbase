@@ -1,4 +1,5 @@
 mod app;
+mod collaboration;
 mod config;
 mod db;
 mod git;

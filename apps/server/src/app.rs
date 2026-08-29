@@ -342,6 +342,9 @@ async fn repo_path(
         "blob",
         "raw",
         "readme",
+        "labels",
+        "issues",
+        "pulls",
     ];
     let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
     let action_index = parts.iter().position(|part| actions.contains(part));
@@ -365,6 +368,18 @@ async fn repo_path(
     }
     if action == "branches" && method == Method::DELETE && !tail.is_empty() {
         return delete_branch(&state, &repo, &tail.join("/")).await;
+    }
+    if ["labels", "issues", "pulls"].contains(&action) {
+        return crate::collaboration::handle(
+            &state,
+            &repo,
+            action,
+            tail,
+            method,
+            body,
+            query.state.as_deref(),
+        )
+        .await;
     }
     if method != Method::GET {
         return Err(ApiError::method_not_allowed());
@@ -692,6 +707,7 @@ struct GitQuery {
     rev: Option<String>,
     path: Option<String>,
     limit: Option<usize>,
+    state: Option<String>,
 }
 
 pub(crate) struct ApiError {
@@ -700,7 +716,7 @@ pub(crate) struct ApiError {
 }
 
 impl ApiError {
-    fn bad_request(message: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             message: message.into(),
@@ -714,7 +730,7 @@ impl ApiError {
         }
     }
 
-    fn method_not_allowed() -> Self {
+    pub(crate) fn method_not_allowed() -> Self {
         Self {
             status: StatusCode::METHOD_NOT_ALLOWED,
             message: "method not allowed".into(),
@@ -913,6 +929,97 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn issue_label_and_pull_request_crud_uses_legacy_schema() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = router(app_state_for_test(temp.path()).await);
+        for (uri, body) in [
+            ("/api/namespaces", r#"{"name":"test"}"#),
+            ("/api/repos", r#"{"namespace":"test","name":"repo"}"#),
+        ] {
+            assert!(
+                app.clone()
+                    .oneshot(
+                        Request::post(uri)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body))
+                            .unwrap()
+                    )
+                    .await
+                    .unwrap()
+                    .status()
+                    .is_success()
+            );
+        }
+        let label = app
+            .clone()
+            .oneshot(
+                Request::post("/api/repos/test/repo/labels")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"bug","color":"ff0000"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(label.status(), StatusCode::CREATED);
+        let issue = app
+            .clone()
+            .oneshot(
+                Request::post("/api/repos/test/repo/issues")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"title":"Broken","body":"details","label_ids":[1]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(issue.status(), StatusCode::CREATED);
+        let comment = app
+            .clone()
+            .oneshot(
+                Request::post("/api/repos/test/repo/issues/1/comments")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"body":"confirmed"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(comment.status(), StatusCode::CREATED);
+        let detail = app
+            .clone()
+            .oneshot(
+                Request::get("/api/repos/test/repo/issues/1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail.status(), StatusCode::OK);
+        let pull = app
+            .clone()
+            .oneshot(
+                Request::post("/api/repos/test/repo/pulls")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"title":"Change","head_branch":"feature","base_branch":"main"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pull.status(), StatusCode::CREATED);
+        let pulls = app
+            .oneshot(
+                Request::get("/api/repos/test/repo/pulls?state=all")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pulls.status(), StatusCode::OK);
     }
 
     async fn app_state_for_test(data_dir: &std::path::Path) -> State {
