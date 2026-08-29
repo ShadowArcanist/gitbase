@@ -4,6 +4,7 @@ use axum::{
     body::Body,
     extract::{Path, Query, State as AppState},
     http::{HeaderMap, Method, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -52,6 +53,7 @@ pub fn router(state: State) -> Router {
         .route("/api/ssh/keys", get(list_ssh_keys).post(add_ssh_key))
         .route("/api/ssh/keys/{id}", axum::routing::delete(delete_ssh_key))
         .fallback(crate::web::serve)
+        .layer(middleware::from_fn(log_request))
         .layer(
             CorsLayer::new()
                 .allow_origin(Any)
@@ -59,6 +61,19 @@ pub fn router(state: State) -> Router {
                 .allow_headers(Any),
         )
         .with_state(state)
+}
+
+async fn log_request(request: axum::extract::Request, next: Next) -> Response {
+    let method = request.method().clone();
+    let uri = request.uri().clone();
+    let started = std::time::Instant::now();
+    let response = next.run(request).await;
+    tracing::info!(
+        "{method} {uri} {} {}ms",
+        response.status().as_u16(),
+        started.elapsed().as_millis()
+    );
+    response
 }
 
 async fn health() -> Json<Health> {
