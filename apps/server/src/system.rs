@@ -9,14 +9,48 @@ pub async fn usage(data: PathBuf, repo: PathBuf, stored_repo_bytes: i64) -> (i64
             .await
             .unwrap_or(0);
     let total = fs2::total_space(&data).unwrap_or(0) as i64;
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
+    let (ram_used, ram_total) = memory_usage();
     (
         non_repo as i64 + stored_repo_bytes,
         total,
-        system.used_memory() as i64,
-        system.total_memory() as i64,
+        ram_used,
+        ram_total,
     )
+}
+
+fn memory_usage() -> (i64, i64) {
+    let cgroup_v2 = (
+        read_number("/sys/fs/cgroup/memory.current"),
+        read_number("/sys/fs/cgroup/memory.max"),
+    );
+    let cgroup_v1 = (
+        read_number("/sys/fs/cgroup/memory/memory.usage_in_bytes"),
+        read_number("/sys/fs/cgroup/memory/memory.limit_in_bytes"),
+    );
+    let (used, total) = if cgroup_v2.0 > 0 {
+        cgroup_v2
+    } else {
+        cgroup_v1
+    };
+    if used > 0 && total > 0 && total < (1_i64 << 50) {
+        return (used, total);
+    }
+
+    let mut system = sysinfo::System::new_all();
+    system.refresh_all();
+    let process_used = sysinfo::get_current_pid()
+        .ok()
+        .and_then(|pid| system.process(pid))
+        .map(|process| process.memory() as i64)
+        .unwrap_or(0);
+    (process_used, system.total_memory() as i64)
+}
+
+fn read_number(path: &str) -> i64 {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0)
 }
 pub async fn backfill(db: SqlitePool, repo_root: PathBuf) {
     let rows: Vec<(i64, String, i64)> = sqlx::query_as("SELECT id,slug,size_bytes FROM repos")
