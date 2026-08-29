@@ -1,0 +1,260 @@
+use anyhow::{Context, bail};
+use serde::Serialize;
+use std::path::Path;
+use tokio::process::Command;
+
+#[derive(Serialize)]
+pub struct Ref {
+    name: String,
+    full: String,
+    target: String,
+    is_tag: bool,
+}
+
+#[derive(Serialize)]
+pub struct Commit {
+    sha: String,
+    parents: Vec<String>,
+    author: String,
+    email: String,
+    date: String,
+    committer: String,
+    subject: String,
+    body: String,
+}
+
+#[derive(Serialize)]
+pub struct TreeEntry {
+    mode: String,
+    #[serde(rename = "type")]
+    kind: String,
+    sha: String,
+    size: i64,
+    path: String,
+    name: String,
+}
+
+pub async fn run(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {
+    let output = Command::new("git")
+        .arg(format!("--git-dir={}", repo.display()))
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "/bin/true")
+        .output()
+        .await
+        .with_context(|| format!("failed to run git {}", args.join(" ")))?;
+    if !output.status.success() {
+        bail!(
+            "git {}: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    Ok(output.stdout)
+}
+
+pub async fn refs(repo: &Path, prefix: &str, is_tag: bool) -> anyhow::Result<Vec<Ref>> {
+    let output = run(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(refname:short)%00%(refname)%00%(objectname)",
+            prefix,
+        ],
+    )
+    .await?;
+    Ok(output
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| {
+            let fields: Vec<_> = line.splitn(3, |byte| *byte == 0).collect();
+            (fields.len() == 3).then(|| Ref {
+                name: String::from_utf8_lossy(fields[0]).into_owned(),
+                full: String::from_utf8_lossy(fields[1]).into_owned(),
+                target: String::from_utf8_lossy(fields[2]).into_owned(),
+                is_tag,
+            })
+        })
+        .collect())
+}
+
+pub async fn head(repo: &Path) -> String {
+    run(repo, &["symbolic-ref", "--short", "HEAD"])
+        .await
+        .ok()
+        .map(|v| String::from_utf8_lossy(&v).trim().to_owned())
+        .unwrap_or_default()
+}
+
+pub async fn commits(
+    repo: &Path,
+    rev: &str,
+    limit: usize,
+    path: &str,
+) -> anyhow::Result<Vec<Commit>> {
+    validate_revision(rev)?;
+    validate_path(path)?;
+    let limit = format!("-n{}", limit.clamp(1, 500));
+    let mut args = vec![
+        "log",
+        "--date=iso-strict",
+        "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%cn%x1f%s%x1f%b%x1e",
+        &limit,
+        rev,
+    ];
+    if !path.is_empty() {
+        args.extend(["--", path]);
+    }
+    let output = run(repo, &args).await?;
+    Ok(output
+        .split(|byte| *byte == 0x1e)
+        .filter_map(|record| {
+            let record = record.strip_prefix(b"\n").unwrap_or(record);
+            let fields: Vec<_> = record.splitn(8, |byte| *byte == 0x1f).collect();
+            (fields.len() == 8).then(|| Commit {
+                sha: text(fields[0]),
+                parents: text(fields[1])
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect(),
+                author: text(fields[2]),
+                email: text(fields[3]),
+                date: text(fields[4]),
+                committer: text(fields[5]),
+                subject: text(fields[6]),
+                body: text(fields[7]).trim_end().to_owned(),
+            })
+        })
+        .collect())
+}
+
+pub async fn commit_count(repo: &Path, rev: &str) -> anyhow::Result<usize> {
+    validate_revision(rev)?;
+    let output = run(repo, &["rev-list", "--count", rev]).await?;
+    Ok(text(&output).trim().parse()?)
+}
+
+pub async fn tree(repo: &Path, rev: &str, path: &str) -> anyhow::Result<Vec<TreeEntry>> {
+    validate_revision(rev)?;
+    validate_path(path)?;
+    let target = if path.is_empty() {
+        rev.to_owned()
+    } else {
+        format!("{rev}:{path}")
+    };
+    let output = run(repo, &["ls-tree", "--long", "-z", &target]).await?;
+    Ok(output
+        .split(|byte| *byte == 0)
+        .filter_map(|record| {
+            let tab = record.iter().position(|byte| *byte == b'\t')?;
+            let (meta, name_with_tab) = record.split_at(tab);
+            let name = &name_with_tab[1..];
+            let fields: Vec<_> = meta
+                .split(|byte| *byte == b' ')
+                .filter(|v| !v.is_empty())
+                .collect();
+            if fields.len() < 3 {
+                return None;
+            }
+            let name = text(name);
+            Some(TreeEntry {
+                mode: text(fields[0]),
+                kind: text(fields[1]),
+                sha: text(fields[2]),
+                size: fields
+                    .get(3)
+                    .and_then(|v| text(v).parse().ok())
+                    .unwrap_or(0),
+                path: if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{}/{name}", path.trim_end_matches('/'))
+                },
+                name,
+            })
+        })
+        .collect())
+}
+
+pub async fn blob(
+    repo: &Path,
+    rev: &str,
+    path: &str,
+    max: usize,
+) -> anyhow::Result<(String, usize, Vec<u8>, bool)> {
+    validate_revision(rev)?;
+    validate_path(path)?;
+    if path.is_empty() {
+        bail!("path required");
+    }
+    let spec = format!("{rev}:{path}");
+    let sha = text(&run(repo, &["rev-parse", &spec]).await?)
+        .trim()
+        .to_owned();
+    let size: usize = text(&run(repo, &["cat-file", "-s", &sha]).await?)
+        .trim()
+        .parse()?;
+    let mut data = run(repo, &["cat-file", "blob", &sha]).await?;
+    let truncated = data.len() > max;
+    data.truncate(max);
+    Ok((sha, size, data, truncated))
+}
+
+pub fn is_binary(data: &[u8]) -> bool {
+    data.iter().take(8000).any(|byte| *byte == 0)
+}
+
+fn validate_revision(value: &str) -> anyhow::Result<()> {
+    if value.is_empty()
+        || value.contains("..")
+        || value.starts_with('-')
+        || value
+            .bytes()
+            .any(|b| !(b.is_ascii_alphanumeric() || b"._-/".contains(&b)))
+    {
+        bail!("invalid revision");
+    }
+    Ok(())
+}
+
+fn validate_path(value: &str) -> anyhow::Result<()> {
+    if value.contains('\0') || value.split('/').any(|part| part == "..") {
+        bail!("invalid path");
+    }
+    Ok(())
+}
+
+fn text(value: &[u8]) -> String {
+    String::from_utf8_lossy(value).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn production_repo() -> Option<PathBuf> {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../experiment/_data/repos/open-source/gitbase.git");
+        path.exists().then_some(path)
+    }
+
+    #[tokio::test]
+    async fn reads_refs_commits_tree_and_blob_from_production_repo() {
+        let Some(repo) = production_repo() else {
+            return;
+        };
+        let branches = refs(&repo, "refs/heads/", false).await.unwrap();
+        assert!(!branches.is_empty());
+        let head = head(&repo).await;
+        assert!(!head.is_empty());
+        assert!(commit_count(&repo, &head).await.unwrap() > 0);
+        assert!(!commits(&repo, &head, 5, "").await.unwrap().is_empty());
+        assert!(!tree(&repo, &head, "").await.unwrap().is_empty());
+        let (_sha, size, data, _) = blob(&repo, &head, "README.md", 5 * 1024 * 1024)
+            .await
+            .unwrap();
+        assert!(size > 0);
+        assert!(!data.is_empty());
+        assert!(!is_binary(&data));
+    }
+}

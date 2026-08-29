@@ -1,6 +1,7 @@
 mod app;
 mod config;
 mod db;
+mod git;
 mod store;
 mod web;
 

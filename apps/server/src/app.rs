@@ -1,6 +1,7 @@
-use crate::{config::Config, store};
+use crate::{config::Config, git, store};
 use axum::{
     Json, Router,
+    body::Body,
     extract::{Path, Query, State as AppState},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -33,6 +34,7 @@ pub fn router(state: State) -> Router {
         .route("/api/activity", get(activity))
         .route("/api/settings", get(settings).patch(patch_settings))
         .route("/api/repos", get(list_repos))
+        .route("/api/repos/{*path}", get(get_repo_path))
         .route("/api/namespaces", get(list_namespaces))
         .route("/api/namespaces/{*name}", get(get_namespace))
         .route("/api/ssh/status", get(ssh_status))
@@ -198,6 +200,114 @@ async fn list_ssh_keys(
     Ok(Json(store::ssh_keys(&state.db).await?))
 }
 
+async fn get_repo_path(
+    AppState(state): AppState<State>,
+    Path(path): Path<String>,
+    Query(query): Query<GitQuery>,
+) -> Result<Response, ApiError> {
+    let actions = [
+        "branches",
+        "tags",
+        "commit-count",
+        "commits",
+        "tree",
+        "blob",
+        "raw",
+        "readme",
+    ];
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let action_index = parts.iter().position(|part| actions.contains(part));
+    let (slug, action, tail) = match action_index {
+        Some(index) => (parts[..index].join("/"), parts[index], &parts[index + 1..]),
+        None => (path.trim_matches('/').to_owned(), "", &[][..]),
+    };
+    let repo = store::repo(&state.db, &slug)
+        .await?
+        .ok_or_else(|| ApiError::not_found("repository not found"))?;
+    if action.is_empty() {
+        return Ok(Json(repo).into_response());
+    }
+    let repo_dir = state.config.repo_dir.join(format!("{}.git", repo.slug));
+    let rev = query
+        .rev
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            if repo.default_branch.is_empty() {
+                "HEAD"
+            } else {
+                &repo.default_branch
+            }
+        });
+    let path = query.path.as_deref().unwrap_or_default();
+    match action {
+        "branches" => {
+            let branches = git::refs(&repo_dir, "refs/heads/", false).await?;
+            let head = git::head(&repo_dir).await;
+            Ok(Json(json!({ "branches": branches, "head": head, "default_branch": repo.default_branch })).into_response())
+        }
+        "tags" => Ok(Json(git::refs(&repo_dir, "refs/tags/", true).await?).into_response()),
+        "commit-count" => {
+            Ok(Json(json!({ "count": git::commit_count(&repo_dir, rev).await? })).into_response())
+        }
+        "commits" if tail.is_empty() => Ok(Json(
+            git::commits(&repo_dir, rev, query.limit.unwrap_or(50), path).await?,
+        )
+        .into_response()),
+        "tree" => {
+            let entries = git::tree(&repo_dir, rev, path).await?;
+            Ok(
+                Json(json!({ "path": path, "rev": rev, "kind": "tree", "entries": entries }))
+                    .into_response(),
+            )
+        }
+        "blob" | "raw" => {
+            let (sha, size, data, truncated) =
+                git::blob(&repo_dir, rev, path, state.config.max_blob_bytes as usize).await?;
+            if action == "raw" {
+                let content_type = mime_guess::from_path(path)
+                    .first_or_octet_stream()
+                    .to_string();
+                return Ok((
+                    [(axum::http::header::CONTENT_TYPE, content_type)],
+                    Body::from(data),
+                )
+                    .into_response());
+            }
+            let binary = git::is_binary(&data);
+            let content = (!binary).then(|| String::from_utf8_lossy(&data).into_owned());
+            Ok(Json(json!({
+                "path": path, "rev": rev, "sha": sha, "size": size,
+                "truncated": truncated, "binary": binary, "content": content
+            }))
+            .into_response())
+        }
+        "readme" => {
+            for name in ["README.md", "README.markdown", "README.txt", "README"] {
+                if let Ok((_sha, size, data, truncated)) =
+                    git::blob(&repo_dir, rev, name, state.config.max_blob_bytes as usize).await
+                {
+                    return Ok(Json(json!({
+                        "exists": true, "path": name,
+                        "content": String::from_utf8_lossy(&data),
+                        "truncated": truncated, "size": size
+                    }))
+                    .into_response());
+                }
+            }
+            Ok(Json(json!({ "exists": false })).into_response())
+        }
+        _ => Err(ApiError::not_found("repository route not found")),
+    }
+}
+
+#[derive(Default, Deserialize)]
+struct GitQuery {
+    rev: Option<String>,
+    path: Option<String>,
+    limit: Option<usize>,
+}
+
 struct ApiError {
     status: StatusCode,
     message: String,
@@ -215,6 +325,15 @@ impl ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             message: message.into(),
+        }
+    }
+}
+
+impl From<anyhow::Error> for ApiError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: error.to_string(),
         }
     }
 }

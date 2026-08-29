@@ -123,3 +123,13 @@ pub async fn ssh_keys(pool: &SqlitePool) -> sqlx::Result<Vec<SshKey>> {
         .fetch_all(pool)
         .await
 }
+
+pub async fn repo(pool: &SqlitePool, slug: &str) -> sqlx::Result<Option<Repo>> {
+    sqlx::query_as(
+        r#"SELECT id, slug, namespace, name, description, default_branch, image_path,
+                  size_bytes, created_at, updated_at FROM repos WHERE slug = ?"#,
+    )
+    .bind(slug)
+    .fetch_optional(pool)
+    .await
+}
