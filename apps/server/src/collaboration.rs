@@ -294,6 +294,24 @@ async fn pulls(
         let base = request
             .base_branch
             .ok_or_else(|| ApiError::bad_request("base_branch required"))?;
+        if head == base {
+            return Err(ApiError::bad_request("head and base branches must differ"));
+        }
+        let repo_dir = state.config.repo_dir.join(format!("{}.git", repo.slug));
+        for branch in [&head, &base] {
+            git::run(
+                &repo_dir,
+                &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+            )
+            .await
+            .map_err(|_| ApiError::bad_request(format!("branch not found: {branch}")))?;
+        }
+        let range = format!("{base}..{head}");
+        if git::commit_count(&repo_dir, &range).await.unwrap_or(0) == 0 {
+            return Err(ApiError::bad_request(
+                "head branch has no commits ahead of base",
+            ));
+        }
         let number: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(number),0)+1 FROM pull_requests WHERE repo_id=?",
         )

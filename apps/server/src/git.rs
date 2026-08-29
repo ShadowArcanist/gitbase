@@ -34,11 +34,11 @@ pub struct Commit {
 pub struct TreeEntry {
     mode: String,
     #[serde(rename = "type")]
-    kind: String,
+    pub(crate) kind: String,
     sha: String,
     size: i64,
     path: String,
-    name: String,
+    pub(crate) name: String,
 }
 
 pub async fn run(repo: &Path, args: &[&str]) -> anyhow::Result<Vec<u8>> {

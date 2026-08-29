@@ -58,6 +58,17 @@ fn dir_size(path: &Path) -> u64 {
         })
         .sum()
 }
+
+pub async fn update_repo_size(db: &SqlitePool, id: i64, path: PathBuf) {
+    let size = tokio::task::spawn_blocking(move || dir_size(&path))
+        .await
+        .unwrap_or(0) as i64;
+    let _ = sqlx::query("UPDATE repos SET size_bytes=? WHERE id=?")
+        .bind(size)
+        .bind(id)
+        .execute(db)
+        .await;
+}
 fn dir_size_except(path: &Path, excluded: &Path) -> u64 {
     if path == excluded {
         return 0;

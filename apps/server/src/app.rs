@@ -481,11 +481,14 @@ async fn repo_path(
             Ok(Json(json!({ "branches": branches, "head": head, "default_branch": repo.default_branch })).into_response())
         }
         "tags" => Ok(Json(git::refs(&repo_dir, "refs/tags/", true).await?).into_response()),
-        "commit-count" => {
-            Ok(Json(json!({ "count": git::commit_count(&repo_dir, rev).await? })).into_response())
-        }
+        "commit-count" => Ok(Json(
+            json!({ "count": git::commit_count(&repo_dir, rev).await.unwrap_or(0) }),
+        )
+        .into_response()),
         "commits" if tail.is_empty() => Ok(Json(
-            git::commits(&repo_dir, rev, query.limit.unwrap_or(50), path).await?,
+            git::commits(&repo_dir, rev, query.limit.unwrap_or(50), path)
+                .await
+                .unwrap_or_default(),
         )
         .into_response()),
         "commits" if tail.len() == 1 => {
@@ -505,6 +508,19 @@ async fn repo_path(
         .into_response()),
         "tree" => {
             let entries = git::tree(&repo_dir, rev, path).await?;
+            if entries.is_empty() && !path.is_empty() {
+                let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+                if let Some(entry) = git::tree(&repo_dir, rev, parent)
+                    .await?
+                    .into_iter()
+                    .find(|entry| entry.name == name && entry.kind == "blob")
+                {
+                    return Ok(Json(json!({
+                        "path": path, "rev": rev, "kind": "blob", "entry": entry
+                    }))
+                    .into_response());
+                }
+            }
             Ok(
                 Json(json!({ "path": path, "rev": rev, "kind": "tree", "entries": entries }))
                     .into_response(),
@@ -1050,6 +1066,37 @@ mod tests {
                     .is_success()
             );
         }
+        let repo_dir = temp.path().join("repos/test/repo.git");
+        let make_commit = |parent: Option<String>, message: &'static str| {
+            let repo_dir = repo_dir.clone();
+            async move {
+                let mut command = tokio::process::Command::new("git");
+                command
+                    .arg(format!("--git-dir={}", repo_dir.display()))
+                    .args(["commit-tree", "4b825dc642cb6eb9a060e54bf8d69288fbee4904"])
+                    .env("GIT_AUTHOR_NAME", "Test")
+                    .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                    .env("GIT_COMMITTER_NAME", "Test")
+                    .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                    .arg("-m")
+                    .arg(message);
+                if let Some(parent) = parent {
+                    command.args(["-p", &parent]);
+                }
+                String::from_utf8(command.output().await.unwrap().stdout)
+                    .unwrap()
+                    .trim()
+                    .to_owned()
+            }
+        };
+        let main = make_commit(None, "main").await;
+        let feature = make_commit(Some(main.clone()), "feature").await;
+        git::run(&repo_dir, &["update-ref", "refs/heads/main", &main])
+            .await
+            .unwrap();
+        git::run(&repo_dir, &["update-ref", "refs/heads/feature", &feature])
+            .await
+            .unwrap();
         let label = app
             .clone()
             .oneshot(

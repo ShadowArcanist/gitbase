@@ -213,6 +213,7 @@ async fn sync_after_push(state: &State, slug: &str, repo_dir: &FsPath) {
             .execute(&state.db)
             .await;
     }
+    crate::system::update_repo_size(&state.db, repo.id, repo_dir.to_path_buf()).await;
 }
 
 async fn serve_file(path: PathBuf, content_type: &'static str) -> Result<Response, HttpError> {
