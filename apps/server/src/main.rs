@@ -1,0 +1,56 @@
+mod app;
+mod config;
+mod db;
+mod web;
+
+use anyhow::Context;
+use app::State;
+use config::Config;
+use tokio::net::TcpListener;
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .init();
+
+    let config = Config::load();
+    tokio::fs::create_dir_all(&config.repo_dir).await?;
+    tokio::fs::create_dir_all(&config.tmp_dir).await?;
+    let db = db::open(&config.db_path).await?;
+    let addr = normalize_addr(&config.addr);
+    let listener = TcpListener::bind(&addr)
+        .await
+        .with_context(|| format!("failed to listen on {addr}"))?;
+    tracing::info!(%addr, data = %config.data_dir.display(), "Gitbase started");
+    axum::serve(listener, app::router(State { db }))
+        .with_graceful_shutdown(shutdown())
+        .await?;
+    Ok(())
+}
+
+fn normalize_addr(addr: &str) -> String {
+    if addr.starts_with(':') {
+        format!("0.0.0.0{addr}")
+    } else {
+        addr.into()
+    }
+}
+
+async fn shutdown() {
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("install Ctrl+C handler")
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("install SIGTERM handler")
+            .recv()
+            .await;
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = terminate => {} }
+}

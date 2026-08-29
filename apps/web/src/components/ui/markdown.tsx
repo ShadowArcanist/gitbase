@@ -81,9 +81,9 @@ export function highlightCode(code: string, lang: string): Promise<string> {
 		const normalized =
 			FENCE_LANG_ALIASES[lang] ??
 			(shikiBundledLangSet.has(lang) ? (lang as ShikiBundledLang) : null);
-		const effectiveLang = normalized ?? "text";
-		if (effectiveLang !== "text") {
-			await ensureLang(highlighter, effectiveLang as ShikiBundledLang);
+		const effectiveLang: ShikiBundledLang | "text" = normalized ?? "text";
+		if (normalized) {
+			await ensureLang(highlighter, normalized);
 		}
 		return highlighter.codeToHtml(code, {
 			lang: effectiveLang,

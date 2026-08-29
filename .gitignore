@@ -6,18 +6,23 @@ data/
 /tmp/
 
 # node
-frontend/node_modules/
-frontend/dist/
+apps/web/node_modules/
+apps/web/dist/
 
 # embedded build output
+apps/server/web/dist/*
+!apps/server/web/dist/.gitkeep
 backend/internal/web/dist/
 
 # go
-backend/bin/
+apps/server/target/
 *.test
 
 # editor / scratch
 tt.tt
 .ai/
+
+# Local production-volume fixture. Never commit customer data or repositories.
+experiment/_data/
 
 experiment

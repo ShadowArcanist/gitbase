@@ -4,108 +4,95 @@ dotenv:
   - deployment.conf
 
 vars:
-  FRONTEND_DIST: backend/internal/web/dist
+  WEB_DIST: apps/server/web/dist
   BIN_DIR: bin
   DEPLOY_PIPELINE_DIR: "{{.HOME}}/developer/admin/deployment-pipeline"
 
 tasks:
   default:
     desc: List tasks
-    cmds:
-      - task --list
+    cmds: [task --list]
 
   deploy:
     desc: Deploy this project using the global CI/CD pipeline
-    silent: true 
+    silent: true
     cmds:
       - '[ -f "{{.DEPLOY_PIPELINE_DIR}}/Taskfile.yml" ] || { echo "Global Taskfile not found"; exit 1; }'
       - task -d {{.DEPLOY_PIPELINE_DIR}} deploy PROJECT_DIR="{{.PWD}}"
 
-  dev:backend:
-    desc: Run Go backend with live rebuild on :3000
-    dir: backend
-    cmds:
-      - go run ./cmd/gitbase
+  dev:server:
+    desc: Run the Rust server on :3000
+    dir: apps/server
+    cmds: [cargo run]
 
-  dev:frontend:
-    desc: Run Vite dev server on :5173 (proxies /api to :3000)
-    dir: frontend
+  dev:web:
+    desc: Run Vite on :5173 (proxies /api to :3000)
+    dir: apps/web
     cmds:
       - bun install
       - bun run dev
 
-  build:frontend:
-    desc: Build frontend and copy output into embed dir
-    dir: frontend
+  build:web:
+    desc: Build the frontend for embedding
     cmds:
-      - bun install
-      - bun run build
-      - rm -rf ../{{.FRONTEND_DIST}}
-      - mkdir -p ../{{.FRONTEND_DIST}}
-      - cp -r dist/. ../{{.FRONTEND_DIST}}/
+      - cd apps/web && bun install && bun run build
+      - rm -rf {{.WEB_DIST}} && mkdir -p {{.WEB_DIST}}
+      - cp -r apps/web/dist/. {{.WEB_DIST}}/
 
-  build:backend:
-    desc: Build single Go binary (embeds frontend)
-    dir: backend
+  build:server:
+    desc: Build the Rust server with its embedded frontend
+    deps: [build:web]
     cmds:
-      - mkdir -p ../{{.BIN_DIR}}
-      - go build -trimpath -ldflags="-s -w" -o ../{{.BIN_DIR}}/gitbase ./cmd/gitbase
+      - cargo build --manifest-path apps/server/Cargo.toml --release --locked
+      - mkdir -p {{.BIN_DIR}}
+      - cp apps/server/target/release/gitbase {{.BIN_DIR}}/gitbase
 
   build:
-    desc: Build frontend + backend
+    desc: Build frontend and server
     cmds:
-      - task: build:frontend
-      - task: build:backend
+      - task: build:server
 
   run:
     desc: Build and run the bundled binary with ./data
     deps: [build]
-    cmds:
-      - ./{{.BIN_DIR}}/gitbase
+    cmds: [./{{.BIN_DIR}}/gitbase]
 
   docker:
     desc: Build Docker image gitbase:local
-    cmds:
-      - docker build -t gitbase:local .
+    cmds: [docker build -t gitbase:local .]
 
   docker:run:
-    desc: Run Docker image, bind 3000, persist ./data
+    desc: Run Docker image, bind ports, and persist ./data
     cmds:
-      - docker run --rm -p 3000:3000 -p 4444:4444 -v {{.ROOT_DIR}}/data:/data -e GITBASE_DATA=/data gitbase:local
+      - docker run --rm -p 3000:3000 -p 2222:2222 -v {{.ROOT_DIR}}/data:/data -e GITBASE_DATA=/data gitbase:local
 
-  vet:
-    desc: go vet backend
-    dir: backend
-    cmds:
-      - go vet ./...
+  fmt:
+    desc: Check Rust formatting
+    cmds: [cargo fmt --manifest-path apps/server/Cargo.toml --check]
 
   test:
-    desc: go test backend
-    dir: backend
-    cmds:
-      - go test ./...
+    desc: Test the Rust server
+    cmds: [cargo test --manifest-path apps/server/Cargo.toml --locked]
 
-  tidy:
-    desc: go mod tidy
-    dir: backend
-    cmds:
-      - go mod tidy
+  clippy:
+    desc: Lint the Rust server
+    cmds: [cargo clippy --manifest-path apps/server/Cargo.toml --all-targets -- -D warnings]
 
   types:
-    desc: tsc --noEmit on frontend
-    dir: frontend
-    cmds:
-      - bun run check-types
+    desc: Type-check the frontend
+    dir: apps/web
+    cmds: [bun run check-types]
 
   check:
-    desc: vet + test + tsc
+    desc: Format, lint, test, and type-check
     cmds:
-      - task: vet
+      - task: fmt
+      - task: clippy
       - task: test
       - task: types
 
   clean:
     desc: Remove build outputs
     cmds:
-      - rm -rf {{.BIN_DIR}} frontend/dist
-      - rm -rf {{.FRONTEND_DIST}}/assets {{.FRONTEND_DIST}}/index.html
+      - rm -rf {{.BIN_DIR}} apps/web/dist apps/server/target
+      - find {{.WEB_DIST}} -mindepth 1 ! -name .gitkeep -delete
