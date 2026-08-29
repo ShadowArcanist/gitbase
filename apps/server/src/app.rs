@@ -49,7 +49,8 @@ pub fn router(state: State) -> Router {
             axum::routing::any(namespace_path),
         )
         .route("/api/ssh/status", get(ssh_status))
-        .route("/api/ssh/keys", get(list_ssh_keys))
+        .route("/api/ssh/keys", get(list_ssh_keys).post(add_ssh_key))
+        .route("/api/ssh/keys/{id}", axum::routing::delete(delete_ssh_key))
         .fallback(crate::web::serve)
         .layer(
             CorsLayer::new()
@@ -344,6 +345,49 @@ async fn list_ssh_keys(
     AppState(state): AppState<State>,
 ) -> Result<Json<Vec<store::SshKey>>, ApiError> {
     Ok(Json(store::ssh_keys(&state.db).await?))
+}
+
+#[derive(Deserialize)]
+struct AddSshKey {
+    name: String,
+    public_key: String,
+}
+async fn add_ssh_key(
+    AppState(state): AppState<State>,
+    Json(request): Json<AddSshKey>,
+) -> Result<(StatusCode, Json<store::SshKey>), ApiError> {
+    if request.name.trim().is_empty() {
+        return Err(ApiError::bad_request("name required"));
+    }
+    let (public_key, fingerprint) = crate::ssh::parse_public_key(&request.public_key)?;
+    let result = sqlx::query("INSERT INTO ssh_keys(name,fingerprint,public_key) VALUES(?,?,?)")
+        .bind(request.name.trim())
+        .bind(&fingerprint)
+        .bind(public_key)
+        .execute(&state.db)
+        .await
+        .map_err(|error| {
+            if error.to_string().contains("UNIQUE") {
+                ApiError::conflict("key already exists")
+            } else {
+                error.into()
+            }
+        })?;
+    let key = sqlx::query_as("SELECT id,name,fingerprint,created_at FROM ssh_keys WHERE id=?")
+        .bind(result.last_insert_rowid())
+        .fetch_one(&state.db)
+        .await?;
+    Ok((StatusCode::CREATED, Json(key)))
+}
+async fn delete_ssh_key(
+    AppState(state): AppState<State>,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    sqlx::query("DELETE FROM ssh_keys WHERE id=?")
+        .bind(id)
+        .execute(&state.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn repo_path(

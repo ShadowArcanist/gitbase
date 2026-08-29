@@ -5,6 +5,7 @@ mod db;
 mod git;
 mod git_http;
 mod media;
+mod ssh;
 mod store;
 mod web;
 
@@ -23,6 +24,11 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&config.repo_dir).await?;
     tokio::fs::create_dir_all(&config.tmp_dir).await?;
     let db = db::open(&config.db_path).await?;
+    let ssh_fingerprint = if config.ssh_enabled {
+        ssh::start(&config, db.clone()).await?
+    } else {
+        String::new()
+    };
     let addr = normalize_addr(&config.addr);
     let listener = TcpListener::bind(&addr)
         .await
@@ -33,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
         app::router(State {
             db,
             config,
-            ssh_fingerprint: String::new(),
+            ssh_fingerprint,
         }),
     )
     .with_graceful_shutdown(shutdown())
