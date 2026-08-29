@@ -216,7 +216,7 @@ pub fn parse_public_key(value: &str) -> anyhow::Result<(String, String)> {
 mod tests {
     use super::*;
     #[tokio::test]
-    async fn clones_an_empty_repository_with_an_authorized_key() {
+    async fn clones_and_pushes_with_an_authorized_key() {
         if Command::new("ssh-keygen").arg("-V").output().await.is_err() {
             return;
         }
@@ -282,7 +282,7 @@ mod tests {
                 &format!("ssh://git@127.0.0.1:{port}/test/repo.git"),
                 destination.to_string_lossy().as_ref(),
             ])
-            .env("GIT_SSH_COMMAND", ssh_command)
+            .env("GIT_SSH_COMMAND", &ssh_command)
             .output()
             .await
             .unwrap();
@@ -292,5 +292,44 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(destination.join(".git").is_dir());
+        tokio::fs::write(destination.join("README.md"), "# SSH test\n")
+            .await
+            .unwrap();
+        for args in [
+            vec!["-C", destination.to_str().unwrap(), "add", "README.md"],
+            vec![
+                "-C",
+                destination.to_str().unwrap(),
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "initial",
+            ],
+            vec![
+                "-C",
+                destination.to_str().unwrap(),
+                "push",
+                "origin",
+                "HEAD:main",
+            ],
+        ] {
+            let output = Command::new("git")
+                .args(args)
+                .env("GIT_SSH_COMMAND", &ssh_command)
+                .output()
+                .await
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        crate::git::run(&repo, &["rev-parse", "--verify", "refs/heads/main"])
+            .await
+            .unwrap();
     }
 }

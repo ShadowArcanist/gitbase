@@ -548,7 +548,16 @@ async fn repo_path(
             .into_response())
         }
         "readme" => {
-            for name in ["README.md", "README.markdown", "README.txt", "README"] {
+            for name in [
+                "README.md",
+                "README.markdown",
+                "README.txt",
+                "README.rst",
+                "README",
+                "readme.md",
+                "readme.txt",
+                "readme",
+            ] {
                 if let Ok((_sha, size, data, truncated)) =
                     git::blob(&repo_dir, rev, name, state.config.max_blob_bytes as usize).await
                 {
