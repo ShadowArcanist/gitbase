@@ -403,6 +403,8 @@ async fn repo_path(
         "tags",
         "commit-count",
         "commits",
+        "diff",
+        "tree-meta",
         "tree",
         "blob",
         "raw",
@@ -478,6 +480,21 @@ async fn repo_path(
         }
         "commits" if tail.is_empty() => Ok(Json(
             git::commits(&repo_dir, rev, query.limit.unwrap_or(50), path).await?,
+        )
+        .into_response()),
+        "commits" if tail.len() == 1 => {
+            let (commit, patch) = git::show(&repo_dir, tail[0]).await?;
+            Ok(Json(json!({"commit":commit,"patch":patch})).into_response())
+        }
+        "diff" => {
+            let sha = query
+                .sha
+                .as_deref()
+                .ok_or_else(|| ApiError::bad_request("sha required"))?;
+            Ok(Json(json!({"sha":sha,"patch":git::diff(&repo_dir,sha).await?})).into_response())
+        }
+        "tree-meta" => Ok(Json(
+            json!({"path":path,"rev":rev,"meta":git::tree_meta(&repo_dir,rev,path).await?}),
         )
         .into_response()),
         "tree" => {
@@ -777,6 +794,7 @@ struct GitQuery {
     path: Option<String>,
     limit: Option<usize>,
     state: Option<String>,
+    sha: Option<String>,
 }
 
 pub(crate) struct ApiError {

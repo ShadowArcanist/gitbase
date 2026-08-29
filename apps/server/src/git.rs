@@ -1,5 +1,6 @@
 use anyhow::{Context, bail};
 use serde::Serialize;
+use serde_json::json;
 use std::path::Path;
 use tokio::process::Command;
 
@@ -249,6 +250,48 @@ pub async fn run_plain(args: &[&str]) -> anyhow::Result<Vec<u8>> {
         );
     }
     Ok(output.stdout)
+}
+
+pub async fn show(repo: &Path, sha: &str) -> anyhow::Result<(Commit, String)> {
+    validate_revision(sha)?;
+    let mut commits = commits(repo, sha, 1, "").await?;
+    let commit = commits.pop().context("commit not found")?;
+    let patch = text(&run(repo, &["show", "--no-color", "--format=", sha]).await?);
+    Ok((commit, patch))
+}
+pub async fn diff(repo: &Path, sha: &str) -> anyhow::Result<String> {
+    validate_revision(sha)?;
+    Ok(text(
+        &run(repo, &["diff-tree", "-p", "--no-color", "--root", sha]).await?,
+    ))
+}
+pub async fn tree_meta(
+    repo: &Path,
+    rev: &str,
+    path: &str,
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    let entries = tree(repo, rev, path).await?;
+    let mut meta = serde_json::Map::new();
+    for entry in entries {
+        let output = run(
+            repo,
+            &[
+                "log",
+                "-1",
+                "--format=%H%x1f%at%x1f%an%x1f%s",
+                rev,
+                "--",
+                &entry.path,
+            ],
+        )
+        .await
+        .unwrap_or_default();
+        let fields: Vec<_> = output.splitn(4, |b| *b == 0x1f).collect();
+        if fields.len() == 4 {
+            meta.insert(entry.name,json!({"sha":text(fields[0]),"time":text(fields[1]).trim().parse::<i64>().unwrap_or(0),"author":text(fields[2]),"subject":text(fields[3]).trim()}));
+        }
+    }
+    Ok(meta)
 }
 
 #[cfg(test)]
