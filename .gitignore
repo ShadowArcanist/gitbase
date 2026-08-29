@@ -12,11 +12,8 @@ apps/web/dist/
 # embedded build output
 apps/server/web/dist/*
 !apps/server/web/dist/.gitkeep
-backend/internal/web/dist/
 
-# go
 apps/server/target/
-*.test
 
 # editor / scratch
 tt.tt

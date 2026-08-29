@@ -92,3 +92,26 @@ Supported environment variables
 | `SSH_ENABLED` | `false` | Enable SSH server for clone/push |
 | `SSH_PORT` | `2222` | SSH listen port |
 | `SSH_HOST` | `0.0.0.0` | SSH listen host |
+
+## Development
+
+Gitbase v2 uses the existing React frontend with a Rust server:
+
+- `apps/web` — React, TypeScript, and Vite
+- `apps/server` — Rust, Axum, SQLx, Git smart HTTP, and SSH
+
+No Go toolchain is required.
+
+```sh
+# Run the Rust tests
+cargo test --manifest-path apps/server/Cargo.toml --locked
+
+# Run the frontend and server separately
+ task dev:web
+ task dev:server
+
+# Build the embedded single-binary application
+ task build
+```
+
+The server continues to use the system `git` executable and is compatible with the existing `/data` volume layout. Before replacing an existing deployment, stop the old container and back up the complete volume. Never run two server versions against the same writable SQLite database.

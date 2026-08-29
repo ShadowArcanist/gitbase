@@ -43,7 +43,7 @@ tasks:
     desc: Build the Rust server with its embedded frontend
     deps: [build:web]
     cmds:
-      - cargo build --manifest-path apps/server/Cargo.toml --release --locked
+      - cargo build --manifest-path apps/server/Cargo.toml --release --locked --target-dir apps/server/target
       - mkdir -p {{.BIN_DIR}}
       - cp apps/server/target/release/gitbase {{.BIN_DIR}}/gitbase
 
