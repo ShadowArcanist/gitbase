@@ -2,6 +2,7 @@ mod app;
 mod config;
 mod db;
 mod git;
+mod git_http;
 mod store;
 mod web;
 

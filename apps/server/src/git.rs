@@ -11,6 +11,12 @@ pub struct Ref {
     is_tag: bool,
 }
 
+impl Ref {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+}
+
 #[derive(Serialize)]
 pub struct Commit {
     sha: String,

@@ -30,6 +30,7 @@ struct Health {
 pub fn router(state: State) -> Router {
     Router::new()
         .route("/api/health", get(health))
+        .route("/git/{*path}", axum::routing::any(crate::git_http::handle))
         .route("/api/stats", get(stats))
         .route("/api/activity", get(activity))
         .route("/api/settings", get(settings).patch(patch_settings))
@@ -423,5 +424,55 @@ mod tests {
         let (status, settings) = get_json(app, "/api/settings").await;
         assert_eq!(status, StatusCode::OK);
         assert!(settings["default_branch"].is_string());
+    }
+
+    #[tokio::test]
+    async fn advertises_production_repository_over_smart_http() {
+        let Some((_app, _temp)) = production_app().await else {
+            return;
+        };
+        let source_repos =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../experiment/_data/repos");
+        if !source_repos.exists() {
+            return;
+        }
+        // The fixture app uses a copied database but repositories remain read-only inputs.
+        let mut state = app_state_for_test(_temp.path()).await;
+        state.config.repo_dir = source_repos;
+        let response = router(state)
+            .oneshot(
+                Request::get("/git/open-source/gitbase.git/info/refs?service=git-upload-pack")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let data = response.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            data.windows(b"# service=git-upload-pack".len())
+                .any(|window| window == b"# service=git-upload-pack")
+        );
+    }
+
+    async fn app_state_for_test(data_dir: &std::path::Path) -> State {
+        let config = Config {
+            addr: ":0".into(),
+            data_dir: data_dir.into(),
+            repo_dir: data_dir.join("repos"),
+            db_path: data_dir.join("app.db"),
+            tmp_dir: data_dir.join("tmp"),
+            max_blob_bytes: 5 * 1024 * 1024,
+            public_url: String::new(),
+            ssh_enabled: false,
+            ssh_port: 2222,
+            ssh_host: "0.0.0.0".into(),
+        };
+        let db = crate::db::open(&config.db_path).await.unwrap();
+        State {
+            db,
+            config,
+            ssh_fingerprint: String::new(),
+        }
     }
 }
