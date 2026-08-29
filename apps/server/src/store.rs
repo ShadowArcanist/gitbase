@@ -79,12 +79,19 @@ pub async fn repos(pool: &SqlitePool, query: &str, namespace: &str) -> sqlx::Res
 
 pub async fn namespaces(pool: &SqlitePool) -> sqlx::Result<Vec<NamespaceSummary>> {
     sqlx::query_as(
-        r#"SELECT n.name, n.description, n.image_path,
+        r#"WITH names AS (
+                SELECT name FROM namespaces
+                UNION
+                SELECT namespace FROM repos WHERE namespace != ''
+           )
+           SELECT names.name, COALESCE(n.description, '') AS description,
+                  COALESCE(n.image_path, '') AS image_path,
                   COUNT(r.id) AS repo_count, COALESCE(SUM(r.size_bytes), 0) AS size_bytes
-           FROM namespaces n
-           LEFT JOIN repos r ON r.namespace = n.name OR r.namespace LIKE n.name || '/%'
-           GROUP BY n.name, n.description, n.image_path
-           ORDER BY n.name"#,
+           FROM names
+           LEFT JOIN namespaces n ON n.name = names.name
+           LEFT JOIN repos r ON r.namespace = names.name OR r.namespace LIKE names.name || '/%'
+           GROUP BY names.name, n.description, n.image_path
+           ORDER BY names.name"#,
     )
     .fetch_all(pool)
     .await

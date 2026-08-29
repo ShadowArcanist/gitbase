@@ -359,8 +359,13 @@ async fn pulls(
             .message
             .filter(|v| !v.is_empty())
             .unwrap_or_else(|| format!("Merge pull request #{number}"));
-        let squash = request.strategy.as_deref() == Some("squash");
-        let sha = git::merge_refs(&repo_dir, &pr.2, &pr.1, &message, squash).await?;
+        let sha = match request.strategy.as_deref() {
+            Some("rebase") => {
+                git::rebase_merge(&repo_dir, &pr.2, &pr.1, &state.config.tmp_dir).await?
+            }
+            Some("squash") => git::merge_refs(&repo_dir, &pr.2, &pr.1, &message, true).await?,
+            _ => git::merge_refs(&repo_dir, &pr.2, &pr.1, &message, false).await?,
+        };
         sqlx::query("UPDATE pull_requests SET state='merged',merge_commit_sha=?,merged_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(&sha).bind(pr.0).execute(&state.db).await?;
         let value = pr_values(&state.db, repo.id, Some(number), "all")
             .await?

@@ -28,5 +28,16 @@ async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
             .await
             .with_context(|| format!("database migration failed: {statement}"))?;
     }
+    let columns: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_table_info('pull_requests')")
+            .fetch_all(pool)
+            .await?;
+    if !columns.iter().any(|column| column == "merge_commit_sha") {
+        sqlx::query(
+            "ALTER TABLE pull_requests ADD COLUMN merge_commit_sha TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }

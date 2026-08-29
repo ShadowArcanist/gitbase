@@ -579,10 +579,14 @@ async fn create_repo(
         .collect::<Vec<_>>()
         .join("/");
     let slug = format!("{namespace}/{name}");
-    let branch = request
-        .default_branch
-        .filter(|v| !v.is_empty())
-        .unwrap_or_else(|| "main".into());
+    let branch = match request.default_branch.filter(|value| !value.is_empty()) {
+        Some(branch) => branch,
+        None => sqlx::query_scalar(
+            "SELECT COALESCE((SELECT value FROM app_settings WHERE key='default_branch'), 'main')",
+        )
+        .fetch_one(&state.db)
+        .await?,
+    };
     if store::repo(&state.db, &slug).await?.is_some() {
         return Err(ApiError::conflict("repository already exists"));
     }

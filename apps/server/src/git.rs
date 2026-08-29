@@ -390,6 +390,52 @@ pub async fn branch_stats(
     Ok((ahead, behind, patch, additions, deletions, files, mergeable))
 }
 
+pub async fn rebase_merge(
+    repo: &Path,
+    base: &str,
+    head: &str,
+    tmp_root: &Path,
+) -> anyhow::Result<String> {
+    validate_revision(base)?;
+    validate_revision(head)?;
+    let dir = tmp_root.join(format!(
+        "rebase-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    tokio::fs::create_dir_all(tmp_root).await?;
+    let dir_text = dir.to_string_lossy().to_string();
+    run(repo, &["worktree", "add", &dir_text, head]).await?;
+    let result = async {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Gitbase",
+                "-c",
+                "user.email=gitbase@localhost",
+                "-C",
+                &dir_text,
+                "rebase",
+                base,
+            ])
+            .output()
+            .await?;
+        if !output.status.success() {
+            bail!("rebase failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
+        let sha = text(&run(repo, &["rev-parse", head]).await?)
+            .trim()
+            .to_owned();
+        run(repo, &["update-ref", &format!("refs/heads/{base}"), &sha]).await?;
+        Ok::<_, anyhow::Error>(sha)
+    }
+    .await;
+    let _ = run(repo, &["worktree", "remove", "--force", &dir_text]).await;
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

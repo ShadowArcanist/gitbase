@@ -25,6 +25,9 @@ async fn main() -> anyhow::Result<()> {
     tokio::fs::create_dir_all(&config.repo_dir).await?;
     tokio::fs::create_dir_all(&config.tmp_dir).await?;
     let db = db::open(&config.db_path).await?;
+    sqlx::query("INSERT INTO namespaces(name) VALUES('default') ON CONFLICT(name) DO NOTHING")
+        .execute(&db)
+        .await?;
     tokio::spawn(system::backfill(db.clone(), config.repo_dir.clone()));
     let ssh_fingerprint = if config.ssh_enabled {
         ssh::start(&config, db.clone()).await?
