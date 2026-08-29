@@ -3,7 +3,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Path, Query, State as AppState},
-    http::StatusCode,
+    http::{Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -34,10 +34,16 @@ pub fn router(state: State) -> Router {
         .route("/api/stats", get(stats))
         .route("/api/activity", get(activity))
         .route("/api/settings", get(settings).patch(patch_settings))
-        .route("/api/repos", get(list_repos))
-        .route("/api/repos/{*path}", get(get_repo_path))
-        .route("/api/namespaces", get(list_namespaces))
-        .route("/api/namespaces/{*name}", get(get_namespace))
+        .route("/api/repos", get(list_repos).post(create_repo))
+        .route("/api/repos/{*path}", axum::routing::any(repo_path))
+        .route(
+            "/api/namespaces",
+            get(list_namespaces).post(create_namespace),
+        )
+        .route(
+            "/api/namespaces/{*name}",
+            axum::routing::any(namespace_path),
+        )
         .route("/api/ssh/status", get(ssh_status))
         .route("/api/ssh/keys", get(list_ssh_keys))
         .fallback(crate::web::serve)
@@ -165,17 +171,136 @@ async fn list_namespaces(
     Ok(Json(store::namespaces(&state.db).await?))
 }
 
-async fn get_namespace(
+async fn namespace_path(
     AppState(state): AppState<State>,
-    Path(name): Path<String>,
-) -> Result<Json<store::Namespace>, ApiError> {
-    if let Some(name) = name.strip_suffix("/repos") {
-        // The dedicated namespace repository route is added with write operations.
-        return Err(ApiError::not_found(format!(
-            "namespace route not found: {name}/repos"
-        )));
+    Path(path): Path<String>,
+    method: Method,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    let (name, action) = path
+        .strip_suffix("/repos")
+        .map(|v| (v, "repos"))
+        .unwrap_or((&path, ""));
+    if action == "repos" {
+        if method != Method::GET {
+            return Err(ApiError::method_not_allowed());
+        }
+        return Ok(Json(store::repos(&state.db, "", name).await?).into_response());
     }
-    Ok(Json(store::namespace(&state.db, &name).await?))
+    match method {
+        Method::GET => Ok(Json(store::namespace(&state.db, name).await?).into_response()),
+        Method::PATCH => {
+            let patch: NamespacePatch = serde_json::from_slice(&body)
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            let new_name = patch
+                .name
+                .as_deref()
+                .filter(|v| !v.is_empty())
+                .unwrap_or(name)
+                .trim_matches('/')
+                .to_owned();
+            if new_name != name {
+                let old = state.config.repo_dir.join(name);
+                let new = state.config.repo_dir.join(&new_name);
+                if old.exists() {
+                    tokio::fs::create_dir_all(new.parent().unwrap())
+                        .await
+                        .map_err(ApiError::internal)?;
+                    tokio::fs::rename(old, new)
+                        .await
+                        .map_err(ApiError::internal)?;
+                }
+                sqlx::query("UPDATE repos SET namespace = ? || substr(namespace, length(?) + 1), slug = ? || substr(slug, length(?) + 1), updated_at=CURRENT_TIMESTAMP WHERE namespace=? OR namespace LIKE ?")
+                    .bind(&new_name).bind(name).bind(&new_name).bind(name).bind(name).bind(format!("{name}/%"))
+                    .execute(&state.db).await?;
+                sqlx::query(
+                    "UPDATE namespaces SET name=?, updated_at=CURRENT_TIMESTAMP WHERE name=?",
+                )
+                .bind(&new_name)
+                .bind(name)
+                .execute(&state.db)
+                .await?;
+            }
+            if let Some(description) = patch.description {
+                sqlx::query("INSERT INTO namespaces(name, description) VALUES (?, ?) ON CONFLICT(name) DO UPDATE SET description=excluded.description, updated_at=CURRENT_TIMESTAMP")
+                    .bind(&new_name).bind(description).execute(&state.db).await?;
+            }
+            let _ = store::record_event(
+                &state.db,
+                "namespace.updated",
+                "namespace",
+                &new_name,
+                "Namespace updated",
+            )
+            .await;
+            Ok(Json(store::namespace(&state.db, &new_name).await?).into_response())
+        }
+        Method::DELETE => {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM repos WHERE namespace=? OR namespace LIKE ?",
+            )
+            .bind(name)
+            .bind(format!("{name}/%"))
+            .fetch_one(&state.db)
+            .await?;
+            if count > 0 {
+                return Err(ApiError::bad_request("namespace is not empty"));
+            }
+            sqlx::query("DELETE FROM namespaces WHERE name=?")
+                .bind(name)
+                .execute(&state.db)
+                .await?;
+            let _ = store::record_event(
+                &state.db,
+                "namespace.deleted",
+                "namespace",
+                name,
+                "Namespace deleted",
+            )
+            .await;
+            Ok(StatusCode::NO_CONTENT.into_response())
+        }
+        _ => Err(ApiError::method_not_allowed()),
+    }
+}
+
+#[derive(Deserialize)]
+struct NamespacePatch {
+    name: Option<String>,
+    description: Option<String>,
+}
+#[derive(Deserialize)]
+struct CreateNamespace {
+    name: String,
+    description: Option<String>,
+}
+async fn create_namespace(
+    AppState(state): AppState<State>,
+    Json(request): Json<CreateNamespace>,
+) -> Result<(StatusCode, Json<store::Namespace>), ApiError> {
+    let name = request.name.trim().trim_matches('/').to_ascii_lowercase();
+    if name.is_empty() {
+        return Err(ApiError::bad_request("name required"));
+    }
+    sqlx::query(
+        "INSERT INTO namespaces(name, description) VALUES (?, ?) ON CONFLICT(name) DO NOTHING",
+    )
+    .bind(&name)
+    .bind(request.description.unwrap_or_default())
+    .execute(&state.db)
+    .await?;
+    let _ = store::record_event(
+        &state.db,
+        "namespace.created",
+        "namespace",
+        &name,
+        "Namespace created",
+    )
+    .await;
+    Ok((
+        StatusCode::CREATED,
+        Json(store::namespace(&state.db, &name).await?),
+    ))
 }
 
 #[derive(Serialize)]
@@ -201,10 +326,12 @@ async fn list_ssh_keys(
     Ok(Json(store::ssh_keys(&state.db).await?))
 }
 
-async fn get_repo_path(
+async fn repo_path(
     AppState(state): AppState<State>,
     Path(path): Path<String>,
     Query(query): Query<GitQuery>,
+    method: Method,
+    body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let actions = [
         "branches",
@@ -226,7 +353,21 @@ async fn get_repo_path(
         .await?
         .ok_or_else(|| ApiError::not_found("repository not found"))?;
     if action.is_empty() {
-        return Ok(Json(repo).into_response());
+        return match method {
+            Method::GET => Ok(Json(repo).into_response()),
+            Method::PATCH => patch_repo(&state, repo, &body).await,
+            Method::DELETE => delete_repo(&state, repo).await,
+            _ => Err(ApiError::method_not_allowed()),
+        };
+    }
+    if action == "branches" && method == Method::POST {
+        return create_branch(&state, &repo, &body).await;
+    }
+    if action == "branches" && method == Method::DELETE && !tail.is_empty() {
+        return delete_branch(&state, &repo, &tail.join("/")).await;
+    }
+    if method != Method::GET {
+        return Err(ApiError::method_not_allowed());
     }
     let repo_dir = state.config.repo_dir.join(format!("{}.git", repo.slug));
     let rev = query
@@ -302,6 +443,250 @@ async fn get_repo_path(
     }
 }
 
+#[derive(Deserialize)]
+struct CreateRepo {
+    namespace: Option<String>,
+    name: String,
+    description: Option<String>,
+    default_branch: Option<String>,
+    import_url: Option<String>,
+    import_token: Option<String>,
+}
+
+async fn create_repo(
+    AppState(state): AppState<State>,
+    Json(request): Json<CreateRepo>,
+) -> Result<(StatusCode, Json<store::Repo>), ApiError> {
+    let namespace = request
+        .namespace
+        .unwrap_or_default()
+        .trim_matches('/')
+        .to_owned();
+    if namespace.is_empty() || request.name.trim().is_empty() {
+        return Err(ApiError::bad_request("namespace and name required"));
+    }
+    let name = slug::slugify(request.name.trim());
+    let namespace = namespace
+        .split('/')
+        .map(slug::slugify)
+        .collect::<Vec<_>>()
+        .join("/");
+    let slug = format!("{namespace}/{name}");
+    let branch = request
+        .default_branch
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "main".into());
+    if store::repo(&state.db, &slug).await?.is_some() {
+        return Err(ApiError::conflict("repository already exists"));
+    }
+    let repo_dir = state.config.repo_dir.join(format!("{slug}.git"));
+    if repo_dir.exists() {
+        return Err(ApiError::conflict("repo path already exists"));
+    }
+    tokio::fs::create_dir_all(repo_dir.parent().unwrap())
+        .await
+        .map_err(ApiError::internal)?;
+    if let Some(url) = request.import_url.filter(|v| !v.trim().is_empty()) {
+        let clone_url = if let Some(token) = request.import_token.filter(|v| !v.is_empty()) {
+            url.strip_prefix("https://")
+                .map(|rest| format!("https://x-access-token:{token}@{rest}"))
+                .unwrap_or(url)
+        } else {
+            url
+        };
+        git::run_plain(&[
+            "clone",
+            "--bare",
+            &clone_url,
+            repo_dir.to_string_lossy().as_ref(),
+        ])
+        .await?;
+    } else {
+        git::run_plain(&["init", "--bare", repo_dir.to_string_lossy().as_ref()]).await?;
+    }
+    let _ = git::run(&repo_dir, &["config", "http.receivepack", "true"]).await;
+    let _ = git::run(&repo_dir, &["config", "http.uploadpack", "true"]).await;
+    let actual_branch = {
+        let head = git::head(&repo_dir).await;
+        if head.is_empty() { branch } else { head }
+    };
+    let _ = git::run(
+        &repo_dir,
+        &[
+            "symbolic-ref",
+            "HEAD",
+            &format!("refs/heads/{actual_branch}"),
+        ],
+    )
+    .await;
+    let created = match store::create_repo(
+        &state.db,
+        &slug,
+        &namespace,
+        &name,
+        request.description.as_deref().unwrap_or_default(),
+        &actual_branch,
+    )
+    .await
+    {
+        Ok(repo) => repo,
+        Err(error) => {
+            let _ = tokio::fs::remove_dir_all(&repo_dir).await;
+            return Err(error.into());
+        }
+    };
+    let _ = store::record_event(
+        &state.db,
+        "repo.created",
+        "repo",
+        &slug,
+        "Repository created",
+    )
+    .await;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+#[derive(Deserialize)]
+struct RepoPatch {
+    description: Option<String>,
+    default_branch: Option<String>,
+    namespace: Option<String>,
+    name: Option<String>,
+}
+
+async fn patch_repo(state: &State, repo: store::Repo, body: &[u8]) -> Result<Response, ApiError> {
+    let patch: RepoPatch =
+        serde_json::from_slice(body).map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let new_namespace = patch.namespace.as_deref().unwrap_or(&repo.namespace);
+    let new_name = patch.name.as_deref().unwrap_or(&repo.name);
+    let new_slug = format!(
+        "{}/{}",
+        new_namespace
+            .trim_matches('/')
+            .split('/')
+            .map(slug::slugify)
+            .collect::<Vec<_>>()
+            .join("/"),
+        slug::slugify(new_name)
+    );
+    let mut repo_dir = state.config.repo_dir.join(format!("{}.git", repo.slug));
+    if new_slug != repo.slug {
+        let target = state.config.repo_dir.join(format!("{new_slug}.git"));
+        if target.exists() {
+            return Err(ApiError::conflict("target path exists"));
+        }
+        tokio::fs::create_dir_all(target.parent().unwrap())
+            .await
+            .map_err(ApiError::internal)?;
+        tokio::fs::rename(&repo_dir, &target)
+            .await
+            .map_err(ApiError::internal)?;
+        repo_dir = target;
+    }
+    let branch = patch
+        .default_branch
+        .as_deref()
+        .unwrap_or(&repo.default_branch);
+    if branch != repo.default_branch {
+        git::run(
+            &repo_dir,
+            &["symbolic-ref", "HEAD", &format!("refs/heads/{branch}")],
+        )
+        .await?;
+    }
+    sqlx::query("UPDATE repos SET slug=?, namespace=?, name=?, description=?, default_branch=?, updated_at=CURRENT_TIMESTAMP WHERE id=?")
+        .bind(&new_slug).bind(new_namespace).bind(new_name)
+        .bind(patch.description.as_deref().unwrap_or(&repo.description)).bind(branch).bind(repo.id)
+        .execute(&state.db).await?;
+    let updated = store::repo(&state.db, &new_slug).await?.unwrap();
+    let _ = store::record_event(
+        &state.db,
+        "repo.updated",
+        "repo",
+        &new_slug,
+        if new_slug == repo.slug {
+            "Repository updated"
+        } else {
+            "Repository renamed"
+        },
+    )
+    .await;
+    Ok(Json(updated).into_response())
+}
+
+async fn delete_repo(state: &State, repo: store::Repo) -> Result<Response, ApiError> {
+    tokio::fs::remove_dir_all(state.config.repo_dir.join(format!("{}.git", repo.slug)))
+        .await
+        .map_err(ApiError::internal)?;
+    sqlx::query("DELETE FROM repos WHERE id=?")
+        .bind(repo.id)
+        .execute(&state.db)
+        .await?;
+    let _ = store::record_event(
+        &state.db,
+        "repo.deleted",
+        "repo",
+        &repo.slug,
+        "Repository deleted",
+    )
+    .await;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+#[derive(Deserialize)]
+struct BranchRequest {
+    name: String,
+    source: Option<String>,
+}
+async fn create_branch(
+    state: &State,
+    repo: &store::Repo,
+    body: &[u8],
+) -> Result<Response, ApiError> {
+    let request: BranchRequest =
+        serde_json::from_slice(body).map_err(|error| ApiError::bad_request(error.to_string()))?;
+    if request.name.trim().is_empty() {
+        return Err(ApiError::bad_request("name required"));
+    }
+    let source = request.source.filter(|v| !v.is_empty()).unwrap_or_else(|| {
+        if repo.default_branch.is_empty() {
+            "HEAD".into()
+        } else {
+            repo.default_branch.clone()
+        }
+    });
+    git::run(
+        &state.config.repo_dir.join(format!("{}.git", repo.slug)),
+        &["branch", request.name.trim(), &source],
+    )
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"name": request.name.trim(), "source": source})),
+    )
+        .into_response())
+}
+
+async fn delete_branch(
+    state: &State,
+    repo: &store::Repo,
+    name: &str,
+) -> Result<Response, ApiError> {
+    if name == repo.default_branch
+        || name == git::head(&state.config.repo_dir.join(format!("{}.git", repo.slug))).await
+    {
+        return Err(ApiError::bad_request(
+            "cannot delete default or HEAD branch",
+        ));
+    }
+    git::run(
+        &state.config.repo_dir.join(format!("{}.git", repo.slug)),
+        &["branch", "-D", name],
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
 #[derive(Default, Deserialize)]
 struct GitQuery {
     rev: Option<String>,
@@ -309,7 +694,7 @@ struct GitQuery {
     limit: Option<usize>,
 }
 
-struct ApiError {
+pub(crate) struct ApiError {
     status: StatusCode,
     message: String,
 }
@@ -322,7 +707,28 @@ impl ApiError {
         }
     }
 
-    fn not_found(message: impl Into<String>) -> Self {
+    fn conflict(message: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            message: message.into(),
+        }
+    }
+
+    fn method_not_allowed() -> Self {
+        Self {
+            status: StatusCode::METHOD_NOT_ALLOWED,
+            message: "method not allowed".into(),
+        }
+    }
+
+    fn internal(error: impl std::fmt::Display) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            message: error.to_string(),
+        }
+    }
+
+    pub(crate) fn not_found(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
             message: message.into(),
@@ -453,6 +859,60 @@ mod tests {
             data.windows(b"# service=git-upload-pack".len())
                 .any(|window| window == b"# service=git-upload-pack")
         );
+    }
+
+    #[tokio::test]
+    async fn creates_and_deletes_namespace_and_repository() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = app_state_for_test(temp.path()).await;
+        let app = router(state);
+        let namespace = app
+            .clone()
+            .oneshot(
+                Request::post("/api/namespaces")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"name":"testing","description":"fixture"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(namespace.status(), StatusCode::CREATED);
+
+        let repository = app
+            .clone()
+            .oneshot(
+                Request::post("/api/repos")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"namespace":"testing","name":"Example Repo"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repository.status(), StatusCode::CREATED);
+        assert!(temp.path().join("repos/testing/example-repo.git").is_dir());
+
+        let repository = app
+            .clone()
+            .oneshot(
+                Request::get("/api/repos/testing/example-repo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repository.status(), StatusCode::OK);
+
+        let deleted = app
+            .oneshot(
+                Request::delete("/api/repos/testing/example-repo")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(deleted.status(), StatusCode::NO_CONTENT);
     }
 
     async fn app_state_for_test(data_dir: &std::path::Path) -> State {

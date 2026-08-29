@@ -133,3 +133,42 @@ pub async fn repo(pool: &SqlitePool, slug: &str) -> sqlx::Result<Option<Repo>> {
     .fetch_optional(pool)
     .await
 }
+
+pub async fn create_repo(
+    pool: &SqlitePool,
+    slug: &str,
+    namespace: &str,
+    name: &str,
+    description: &str,
+    default_branch: &str,
+) -> sqlx::Result<Repo> {
+    let result = sqlx::query(
+        "INSERT INTO repos (slug, namespace, name, description, default_branch) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(slug).bind(namespace).bind(name).bind(description).bind(default_branch)
+    .execute(pool).await?;
+    repo(pool, slug)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+        .map(|mut repo| {
+            repo.id = result.last_insert_rowid();
+            repo
+        })
+}
+
+pub async fn record_event(
+    pool: &SqlitePool,
+    kind: &str,
+    target_kind: &str,
+    target: &str,
+    message: &str,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO events (kind, target_kind, target, message) VALUES (?, ?, ?, ?)")
+        .bind(kind)
+        .bind(target_kind)
+        .bind(target)
+        .bind(message)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
