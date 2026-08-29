@@ -4,6 +4,7 @@ mod config;
 mod db;
 mod git;
 mod git_http;
+mod media;
 mod store;
 mod web;
 

@@ -3,7 +3,7 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Path, Query, State as AppState},
-    http::{Method, StatusCode},
+    http::{HeaderMap, Method, StatusCode},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -34,6 +34,10 @@ pub fn router(state: State) -> Router {
         .route("/api/stats", get(stats))
         .route("/api/activity", get(activity))
         .route("/api/settings", get(settings).patch(patch_settings))
+        .route(
+            "/api/settings/commit-avatar",
+            axum::routing::any(commit_avatar),
+        )
         .route("/api/repos", get(list_repos).post(create_repo))
         .route("/api/repos/{*path}", axum::routing::any(repo_path))
         .route(
@@ -175,12 +179,19 @@ async fn namespace_path(
     AppState(state): AppState<State>,
     Path(path): Path<String>,
     method: Method,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
-    let (name, action) = path
-        .strip_suffix("/repos")
-        .map(|v| (v, "repos"))
-        .unwrap_or((&path, ""));
+    let (name, action) = if let Some(name) = path.strip_suffix("/repos") {
+        (name, "repos")
+    } else if let Some(name) = path.strip_suffix("/image") {
+        (name, "image")
+    } else {
+        (&*path, "")
+    };
+    if action == "image" {
+        return crate::media::namespace_image(&state, name, method, &headers, &body).await;
+    }
     if action == "repos" {
         if method != Method::GET {
             return Err(ApiError::method_not_allowed());
@@ -303,6 +314,15 @@ async fn create_namespace(
     ))
 }
 
+async fn commit_avatar(
+    AppState(state): AppState<State>,
+    method: Method,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, ApiError> {
+    crate::media::commit_avatar(&state, method, headers, body).await
+}
+
 #[derive(Serialize)]
 struct SshStatus {
     enabled: bool,
@@ -331,6 +351,7 @@ async fn repo_path(
     Path(path): Path<String>,
     Query(query): Query<GitQuery>,
     method: Method,
+    headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Result<Response, ApiError> {
     let actions = [
@@ -342,6 +363,7 @@ async fn repo_path(
         "blob",
         "raw",
         "readme",
+        "image",
         "labels",
         "issues",
         "pulls",
@@ -368,6 +390,9 @@ async fn repo_path(
     }
     if action == "branches" && method == Method::DELETE && !tail.is_empty() {
         return delete_branch(&state, &repo, &tail.join("/")).await;
+    }
+    if action == "image" {
+        return crate::media::repo_image(&state, &repo, method, &headers, &body).await;
     }
     if ["labels", "issues", "pulls"].contains(&action) {
         return crate::collaboration::handle(
@@ -737,7 +762,7 @@ impl ApiError {
         }
     }
 
-    fn internal(error: impl std::fmt::Display) -> Self {
+    pub(crate) fn internal(error: impl std::fmt::Display) -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
             message: error.to_string(),
@@ -1020,6 +1045,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(pulls.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn uploads_and_serves_images() {
+        let temp = tempfile::tempdir().unwrap();
+        let app = router(app_state_for_test(temp.path()).await);
+        for (uri, body) in [
+            ("/api/namespaces", r#"{"name":"test"}"#),
+            ("/api/repos", r#"{"namespace":"test","name":"repo"}"#),
+        ] {
+            app.clone()
+                .oneshot(
+                    Request::post(uri)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+        }
+        let multipart=b"--test\r\nContent-Disposition: form-data; name=\"image\"; filename=\"avatar.png\"\r\nContent-Type: image/png\r\n\r\nPNGDATA\r\n--test--\r\n";
+        for uri in [
+            "/api/settings/commit-avatar",
+            "/api/repos/test/repo/image",
+            "/api/namespaces/test/image",
+        ] {
+            let uploaded = app
+                .clone()
+                .oneshot(
+                    Request::post(uri)
+                        .header("content-type", "multipart/form-data; boundary=test")
+                        .body(Body::from(multipart.as_slice()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert!(
+                uploaded.status().is_success(),
+                "upload failed for {uri}: {}",
+                uploaded.status()
+            );
+            let served = app
+                .clone()
+                .oneshot(Request::get(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(served.status(), StatusCode::OK);
+        }
     }
 
     async fn app_state_for_test(data_dir: &std::path::Path) -> State {
