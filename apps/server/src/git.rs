@@ -211,8 +211,11 @@ pub fn is_binary(data: &[u8]) -> bool {
 }
 
 fn validate_revision(value: &str) -> anyhow::Result<()> {
+    let range_valid = value.split_once("..").is_some_and(|(left, right)| {
+        !left.is_empty() && !right.is_empty() && !left.contains("..") && !right.contains("..")
+    });
     if value.is_empty()
-        || value.contains("..")
+        || (value.contains("..") && !range_valid)
         || value.starts_with('-')
         || value
             .bytes()
@@ -292,6 +295,99 @@ pub async fn tree_meta(
         }
     }
     Ok(meta)
+}
+
+pub async fn merge_refs(
+    repo: &Path,
+    target: &str,
+    source: &str,
+    message: &str,
+    squash: bool,
+) -> anyhow::Result<String> {
+    validate_revision(target)?;
+    validate_revision(source)?;
+    let target_ref = format!("refs/heads/{target}");
+    let source_ref = format!("refs/heads/{source}");
+    let target_sha = text(&run(repo, &["rev-parse", &target_ref]).await?)
+        .trim()
+        .to_owned();
+    let source_sha = text(&run(repo, &["rev-parse", &source_ref]).await?)
+        .trim()
+        .to_owned();
+    let tree = text(
+        &run(
+            repo,
+            &["merge-tree", "--write-tree", &target_sha, &source_sha],
+        )
+        .await?,
+    )
+    .lines()
+    .next()
+    .unwrap_or("")
+    .trim()
+    .to_owned();
+    if tree.len() != 40 {
+        bail!("merge conflict");
+    }
+    let mut command = Command::new("git");
+    command.arg(format!("--git-dir={}", repo.display())).args([
+        "-c",
+        "user.name=Gitbase",
+        "-c",
+        "user.email=gitbase@localhost",
+        "commit-tree",
+        &tree,
+        "-p",
+        &target_sha,
+    ]);
+    if !squash {
+        command.args(["-p", &source_sha]);
+    }
+    command.args(["-m", message]);
+    let output = command.output().await?;
+    if !output.status.success() {
+        bail!("commit-tree: {}", String::from_utf8_lossy(&output.stderr));
+    }
+    let sha = text(&output.stdout).trim().to_owned();
+    run(repo, &["update-ref", &target_ref, &sha, &target_sha]).await?;
+    Ok(sha)
+}
+pub async fn branch_stats(
+    repo: &Path,
+    base: &str,
+    head: &str,
+) -> anyhow::Result<(i64, i64, String, i64, i64, i64, bool)> {
+    validate_revision(base)?;
+    validate_revision(head)?;
+    let ahead = text(&run(repo, &["rev-list", "--count", &format!("{base}..{head}")]).await?)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    let behind = text(&run(repo, &["rev-list", "--count", &format!("{head}..{base}")]).await?)
+        .trim()
+        .parse()
+        .unwrap_or(0);
+    let patch = text(
+        &run(repo, &["diff", "--no-color", &format!("{base}...{head}")])
+            .await
+            .unwrap_or_default(),
+    );
+    let mut files = 0;
+    let mut additions = 0;
+    let mut deletions = 0;
+    for line in patch.lines() {
+        if line.starts_with("diff --git ") {
+            files += 1;
+        } else if line.starts_with('+') && !line.starts_with("+++") {
+            additions += 1;
+        } else if line.starts_with('-') && !line.starts_with("---") {
+            deletions += 1;
+        }
+    }
+    let mergeable = run(repo, &["merge-tree", "--write-tree", base, head])
+        .await
+        .is_ok();
+    Ok((ahead, behind, patch, additions, deletions, files, mergeable))
 }
 
 #[cfg(test)]

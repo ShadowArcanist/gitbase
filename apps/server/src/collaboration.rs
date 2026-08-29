@@ -341,21 +341,26 @@ async fn pulls(
         .await;
     }
     if tail.len() >= 2 && tail[1] == "merge" && method == Method::POST {
+        #[derive(Deserialize)]
+        struct MergeRequest {
+            message: Option<String>,
+            strategy: Option<String>,
+        }
+        let request: MergeRequest = if body.is_empty() {
+            MergeRequest {
+                message: None,
+                strategy: None,
+            }
+        } else {
+            parse(body)?
+        };
         let repo_dir = state.config.repo_dir.join(format!("{}.git", repo.slug));
-        git::run(
-            &repo_dir,
-            &[
-                "update-ref",
-                &format!("refs/heads/{}", pr.2),
-                &format!("refs/heads/{}", pr.1),
-            ],
-        )
-        .await?;
-        let sha = String::from_utf8_lossy(
-            &git::run(&repo_dir, &["rev-parse", &format!("refs/heads/{}", pr.2)]).await?,
-        )
-        .trim()
-        .to_owned();
+        let message = request
+            .message
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| format!("Merge pull request #{number}"));
+        let squash = request.strategy.as_deref() == Some("squash");
+        let sha = git::merge_refs(&repo_dir, &pr.2, &pr.1, &message, squash).await?;
         sqlx::query("UPDATE pull_requests SET state='merged',merge_commit_sha=?,merged_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(&sha).bind(pr.0).execute(&state.db).await?;
         let value = pr_values(&state.db, repo.id, Some(number), "all")
             .await?
@@ -365,13 +370,12 @@ async fn pulls(
     }
     if tail.len() >= 2 && tail[1] == "update-branch" && method == Method::POST {
         let repo_dir = state.config.repo_dir.join(format!("{}.git", repo.slug));
-        git::run(
+        git::merge_refs(
             &repo_dir,
-            &[
-                "update-ref",
-                &format!("refs/heads/{}", pr.1),
-                &format!("refs/heads/{}", pr.2),
-            ],
+            &pr.1,
+            &pr.2,
+            &format!("Merge branch '{}' into {}", pr.2, pr.1),
+            false,
         )
         .await?;
         return Ok(Json(json!({"ok":true})).into_response());
@@ -383,7 +387,41 @@ async fn pulls(
                 .pop()
                 .unwrap();
             let comments = comment_values(&state.db, "pr_comments", "pr_id", pr.0).await?;
-            Ok(Json(json!({"pull_request":value,"comments":comments,"mergeable":true,"behind_by":0,"ahead_by":0,"files_changed":0})).into_response())
+            let repo_dir = state.config.repo_dir.join(format!("{}.git", repo.slug));
+            let (head_exists, base_exists) = (
+                git::run(
+                    &repo_dir,
+                    &["rev-parse", "--verify", &format!("refs/heads/{}", pr.1)],
+                )
+                .await
+                .is_ok(),
+                git::run(
+                    &repo_dir,
+                    &["rev-parse", "--verify", &format!("refs/heads/{}", pr.2)],
+                )
+                .await
+                .is_ok(),
+            );
+            let mut response = json!({"pull_request":value,"comments":comments,"head_exists":head_exists,"base_exists":base_exists});
+            if head_exists
+                && base_exists
+                && let Ok((ahead, behind, diff, additions, deletions, changed_files, can_merge)) =
+                    git::branch_stats(&repo_dir, &pr.2, &pr.1).await
+            {
+                response["ahead"] = json!(ahead);
+                response["behind"] = json!(behind);
+                response["diff"] = json!(diff);
+                response["additions"] = json!(additions);
+                response["deletions"] = json!(deletions);
+                response["changed_files"] = json!(changed_files);
+                response["can_merge"] = json!(can_merge);
+                response["commits"] = json!(
+                    git::commits(&repo_dir, &format!("{}..{}", pr.2, pr.1), 100, "")
+                        .await
+                        .unwrap_or_default()
+                );
+            }
+            Ok(Json(response).into_response())
         }
         Method::PATCH => {
             let request: PrRequest = parse(body)?;
