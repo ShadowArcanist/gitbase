@@ -2,7 +2,7 @@ use crate::{config::Config, git, store};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Path, Query, State as AppState},
+    extract::{DefaultBodyLimit, Path, Query, State as AppState},
     http::{HeaderMap, Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -30,8 +30,9 @@ struct Health {
 
 pub fn router(state: State) -> Router {
     Router::new()
-        .route("/api/health", get(health))
         .route("/git/{*path}", axum::routing::any(crate::git_http::handle))
+        .route_layer(DefaultBodyLimit::disable())
+        .route("/api/health", get(health))
         .route("/api/stats", get(stats))
         .route("/api/activity", get(activity))
         .route("/api/settings", get(settings).patch(patch_settings))
@@ -1276,8 +1277,19 @@ mod tests {
         tokio::fs::write(source.join("README.md"), "hello")
             .await
             .unwrap();
+        let mut large_file = vec![0; 3 * 1024 * 1024];
+        let mut value = 0x1234_5678_u32;
+        for byte in &mut large_file {
+            value ^= value << 13;
+            value ^= value >> 17;
+            value ^= value << 5;
+            *byte = value as u8;
+        }
+        tokio::fs::write(source.join("large.bin"), large_file)
+            .await
+            .unwrap();
         for args in [
-            ["add", "README.md"].as_slice(),
+            ["add", "README.md", "large.bin"].as_slice(),
             ["commit", "-m", "initial"].as_slice(),
         ] {
             assert!(
@@ -1314,6 +1326,13 @@ mod tests {
                 .await
                 .unwrap(),
             "hello"
+        );
+        assert_eq!(
+            tokio::fs::metadata(clone.join("large.bin"))
+                .await
+                .unwrap()
+                .len(),
+            3 * 1024 * 1024
         );
         server.abort();
     }
