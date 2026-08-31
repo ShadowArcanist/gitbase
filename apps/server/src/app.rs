@@ -31,7 +31,6 @@ struct Health {
 pub fn router(state: State) -> Router {
     Router::new()
         .route("/git/{*path}", axum::routing::any(crate::git_http::handle))
-        .route_layer(DefaultBodyLimit::disable())
         .route("/api/health", get(health))
         .route("/api/stats", get(stats))
         .route("/api/activity", get(activity))
@@ -61,6 +60,7 @@ pub fn router(state: State) -> Router {
                 .allow_methods(Any)
                 .allow_headers(Any),
         )
+        .layer(DefaultBodyLimit::disable())
         .with_state(state)
 }
 
@@ -1254,6 +1254,16 @@ mod tests {
         store::create_repo(&state.db, "test/repo", "test", "repo", "", "main")
             .await
             .unwrap();
+        let large_request = router(state.clone())
+            .oneshot(
+                Request::post("/git/test/repo.git/git-receive-pack")
+                    .header("content-type", "application/x-git-receive-pack-request")
+                    .body(Body::from(vec![0; 3 * 1024 * 1024]))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(large_request.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let server = tokio::spawn(axum::serve(listener, router(state)).into_future());
