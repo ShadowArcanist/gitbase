@@ -10,7 +10,11 @@ const queryClient = new QueryClient({
 	defaultOptions: {
 		queries: {
 			staleTime: 30 * 1000,
-			refetchOnWindowFocus: false,
+			// Git pushes happen outside the UI, so active queries need to refresh
+			// without relying on mutations in this browser to invalidate them.
+			refetchInterval: 15_000,
+			refetchIntervalInBackground: false,
+			refetchOnWindowFocus: "always",
 		},
 	},
 });
