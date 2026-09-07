@@ -6,11 +6,6 @@ import ReactDOM from "react-dom/client";
 import { routeTree } from "./routeTree.gen";
 import "./styles.css";
 
-void import("@/lib/shiki-bundle").then((m) => {
-	m.warmHighlighter();
-	m.prewarmCommonLangs();
-});
-
 const queryClient = new QueryClient({
 	defaultOptions: {
 		queries: {

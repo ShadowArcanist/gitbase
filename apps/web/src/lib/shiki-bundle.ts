@@ -153,6 +153,8 @@ export function ensureLang(
 		.then((mod) => highlighter.loadLanguage(mod as never))
 		.then(() => {
 			loadedLangs.add(lang);
+		})
+		.finally(() => {
 			inflightLangs.delete(lang);
 		});
 	inflightLangs.set(lang, p);

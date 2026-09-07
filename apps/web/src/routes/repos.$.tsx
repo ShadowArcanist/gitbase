@@ -28,16 +28,14 @@ import {
 	TerminalIcon,
 	Trash2Icon,
 } from "lucide-react";
-import { Suspense, use, useMemo, useState } from "react";
+import { lazy, Suspense, use, useMemo, useState } from "react";
 import { toast } from "sonner";
 
 import { CodeFileView } from "@/components/repo/code-file-view";
 import { CommitAvatar } from "@/components/repo/commit-avatar";
-import { CommitPage } from "@/components/repo/commit-page";
 import { IssueDetail } from "@/components/repo/issue-detail";
 import { IssuesTab } from "@/components/repo/issues-tab";
 import { LabelsPage } from "@/components/repo/labels-page";
-import { PullDetail } from "@/components/repo/pull-detail";
 import { PullsTab } from "@/components/repo/pulls-tab";
 import { RepoFileTree } from "@/components/repo/repo-file-tree";
 import { FolderView } from "@/components/repo/folder-view";
@@ -81,6 +79,14 @@ import { Textarea } from "@/components/ui/textarea";
 import { type Repo, api, slugToUrl } from "@/lib/api";
 import { formatRelativeTime } from "@/lib/format-relative-time";
 import { cn, formatBytes } from "@/lib/utils";
+
+const CommitPage = lazy(() =>
+	import("@/components/repo/commit-page").then((module) => ({ default: module.CommitPage })),
+);
+
+const PullDetail = lazy(() =>
+	import("@/components/repo/pull-detail").then((module) => ({ default: module.PullDetail })),
+);
 
 type Tab = "code" | "commits" | "branches" | "issues" | "pulls" | "settings";
 
@@ -908,7 +914,13 @@ function CommitsTab({
 	const pageCommits = filtered.slice(page * PAGE_SIZE, (page + 1) * PAGE_SIZE);
 	const totalPages = Math.ceil(filtered.length / PAGE_SIZE);
 
-	if (sha) return <CommitPage slug={repo.slug} sha={sha} scrollToFile={file} />;
+	if (sha) {
+		return (
+			<Suspense fallback={<p>Loading commit…</p>}>
+				<CommitPage slug={repo.slug} sha={sha} scrollToFile={file} />
+			</Suspense>
+		);
+	}
 	return (
 		<div className="flex flex-col gap-3">
 			<div className="relative">
@@ -1602,6 +1614,7 @@ function PullsTabWrapper({ repo, search }: { repo: Repo; search: RepoSearch }) {
 	const nav = useNavigate();
 	if (search.pr) {
 		return (
+			<Suspense fallback={<p>Loading pull request…</p>}>
 			<PullDetail
 				repo={repo}
 				number={search.pr}
@@ -1613,6 +1626,7 @@ function PullsTabWrapper({ repo, search }: { repo: Repo; search: RepoSearch }) {
 					})
 				}
 			/>
+			</Suspense>
 		);
 	}
 	return (

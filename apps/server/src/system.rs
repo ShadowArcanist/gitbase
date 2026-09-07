@@ -2,20 +2,19 @@ use sqlx::SqlitePool;
 use std::path::{Path, PathBuf};
 
 pub async fn usage(data: PathBuf, repo: PathBuf, stored_repo_bytes: i64) -> (i64, i64, i64, i64) {
-    let data_for_walk = data.clone();
-    let repo_for_walk = repo.clone();
-    let non_repo =
-        tokio::task::spawn_blocking(move || dir_size_except(&data_for_walk, &repo_for_walk))
-            .await
-            .unwrap_or(0);
-    let total = fs2::total_space(&data).unwrap_or(0) as i64;
-    let (ram_used, ram_total) = memory_usage();
-    (
-        non_repo as i64 + stored_repo_bytes,
-        total,
-        ram_used,
-        ram_total,
-    )
+    tokio::task::spawn_blocking(move || {
+        let non_repo = dir_size_except(&data, &repo);
+        let total = fs2::total_space(&data).unwrap_or(0) as i64;
+        let (ram_used, ram_total) = memory_usage();
+        (
+            non_repo as i64 + stored_repo_bytes,
+            total,
+            ram_used,
+            ram_total,
+        )
+    })
+    .await
+    .unwrap_or((stored_repo_bytes, 0, 0, 0))
 }
 
 fn memory_usage() -> (i64, i64) {
@@ -38,8 +37,19 @@ fn memory_usage() -> (i64, i64) {
     } else {
         cgroup_v1
     };
-    let mut system = sysinfo::System::new_all();
-    system.refresh_all();
+    let mut system = sysinfo::System::new();
+    if total <= 0 || total >= (1_i64 << 50) {
+        system.refresh_memory();
+    }
+    if used <= 0
+        && let Ok(pid) = sysinfo::get_current_pid()
+    {
+        system.refresh_processes_specifics(
+            sysinfo::ProcessesToUpdate::Some(&[pid]),
+            true,
+            sysinfo::ProcessRefreshKind::nothing().with_memory(),
+        );
+    }
     let process_used = sysinfo::get_current_pid()
         .ok()
         .and_then(|pid| system.process(pid))
